@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FluidBeam</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        background: #0f172a;
+        color: #e2e8f0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 100vh;
+      }
+      .card {
+        background: #1e293b;
+        padding: 24px 32px;
+        border-radius: 12px;
+        text-align: center;
+        border: 1px solid #334155;
+      }
+      .muted {
+        color: #94a3b8;
+        font-size: 13px;
+        margin-top: 8px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h2>FluidBeam Desktop</h2>
+      <div id="status" class="muted">Starting core…</div>
+    </div>
+    <script>
+      window.addEventListener("DOMContentLoaded", async () => {
+        const el = document.getElementById("status");
+        try {
+          const info = await window.__TAURI__.core.invoke("get_status");
+          el.textContent = info;
+        } catch (err) {
+          el.textContent = "Error: " + err;
+        }
+      });
+    </script>
+  </body>
+</html>
