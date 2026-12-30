@@ -1,10 +1,10 @@
 package com.asif.fluidbeam
 
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -15,12 +15,25 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import uniffi.fluidbeam_core.FbEngine
 import org.json.JSONObject
+import uniffi.fluidbeam_core.FbEngine
+import uniffi.fluidbeam_core.FbProgressListener
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+private data class ActiveTransferUi(
+    val msgId: Long,
+    val direction: String, // "Sending" or "Receiving"
+    val file: String,
+    val doneBytes: Long,
+    val totalBytes: Long,
+    val speedMbps: Double,
+    val etaSeconds: Long?
+)
 
 class MainActivity : ComponentActivity() {
     private val ioExecutor = Executors.newCachedThreadPool()
@@ -46,15 +59,15 @@ class MainActivity : ComponentActivity() {
                     engine = engine,
                     engineError = engineInitError,
                     onStageUris = { uris -> stageUrisToCache(uris) },
-                    onStartTransferService = { label ->
-                        val i = Intent(this, TransferForegroundService::class.java)
-                            .putExtra(TransferForegroundService.EXTRA_LABEL, label)
-                        startForegroundService(i)
+                    onStageTree = { treeUri -> stageTreeToCache(treeUri) },
+                    onStartTransferService = { title, text ->
+                        TransferForegroundService.start(this, title, text)
+                    },
+                    onUpdateTransferService = { title, text, progress ->
+                        TransferForegroundService.updateProgress(this, title, text, progress, 100)
                     },
                     onStopTransferService = {
-                        val i = Intent(this, TransferForegroundService::class.java)
-                            .setAction(TransferForegroundService.ACTION_STOP)
-                        startService(i)
+                        TransferForegroundService.stop(this)
                     },
                     onRunBackground = { block -> ioExecutor.execute(block) },
                     onRunUi = { block -> runOnUiThread(block) },
@@ -79,10 +92,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stageUrisToCache(uris: List<Uri>): List<String> {
-        val stageDir = File(cacheDir, "outgoing").apply { mkdirs() }
+        val stageDir = File(cacheDir, "outgoing").apply {
+            deleteRecursively()
+            mkdirs()
+        }
         val paths = mutableListOf<String>()
         for (uri in uris) {
-            val name = queryFileName(uri) ?: "file_${System.currentTimeMillis()}"
+            val name = sanitizeName(queryFileName(uri) ?: "file_${System.currentTimeMillis()}")
             val outFile = File(stageDir, name)
             contentResolver.openInputStream(uri)?.use { input ->
                 outFile.outputStream().use { output -> input.copyTo(output) }
@@ -90,6 +106,51 @@ class MainActivity : ComponentActivity() {
             if (outFile.exists()) paths.add(outFile.absolutePath)
         }
         return paths
+    }
+
+    private fun stageTreeToCache(treeUri: Uri): List<String> {
+        val stageDir = File(cacheDir, "outgoing_folder").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+        val rootName = sanitizeName(queryFileName(rootDocUri) ?: "folder_${System.currentTimeMillis()}")
+        val rootFolder = File(stageDir, rootName).apply { mkdirs() }
+        copyTreeRecursive(treeUri, rootDocId, rootFolder)
+        return listOf(rootFolder.absolutePath)
+    }
+
+    private fun copyTreeRecursive(treeUri: Uri, parentDocId: String, destDir: File) {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        contentResolver.query(childrenUri, projection, null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val childDocId = c.getString(0) ?: continue
+                val rawName = c.getString(1) ?: "item"
+                val mimeType = c.getString(2).orEmpty()
+                val safeName = sanitizeName(rawName)
+                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    val subDir = File(destDir, safeName).apply { mkdirs() }
+                    copyTreeRecursive(treeUri, childDocId, subDir)
+                } else {
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                    val outFile = File(destDir, safeName)
+                    contentResolver.openInputStream(docUri)?.use { input ->
+                        outFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sanitizeName(name: String): String {
+        val cleaned = name.replace("/", "_").replace("\\", "_").trim()
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "item" else cleaned
     }
 
     private fun queryFileName(uri: Uri): String? {
@@ -100,6 +161,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun formatEta(seconds: Long?): String {
+    if (seconds == null || seconds <= 0L) return ""
+    return if (seconds >= 60L) {
+        val m = seconds / 60L
+        val s = seconds % 60L
+        " · ${m}m ${s}s left"
+    } else {
+        " · ${seconds}s left"
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FluidBeamApp(
@@ -107,7 +179,9 @@ private fun FluidBeamApp(
     engine: FbEngine?,
     engineError: String?,
     onStageUris: (List<Uri>) -> List<String>,
-    onStartTransferService: (String) -> Unit,
+    onStageTree: (Uri) -> List<String>,
+    onStartTransferService: (String, String) -> Unit,
+    onUpdateTransferService: (String, String, Int) -> Unit,
     onStopTransferService: () -> Unit,
     onRunBackground: (() -> Unit) -> Unit,
     onRunUi: (() -> Unit) -> Unit,
@@ -119,6 +193,10 @@ private fun FluidBeamApp(
     var messages by remember { mutableStateOf(db.listMessages(selected.id)) }
     var draft by remember { mutableStateOf("") }
     var isReceiving by remember { mutableStateOf(false) }
+    var isSending by remember { mutableStateOf(false) }
+    var activeTransfer by remember { mutableStateOf<ActiveTransferUi?>(null) }
+    val keepListening = remember { AtomicBoolean(false) }
+
     var showPairDialog by remember { mutableStateOf(false) }
     var pairName by remember { mutableStateOf("Asif's PC") }
     var pairAddr by remember { mutableStateOf(selected.addr) }
@@ -127,6 +205,160 @@ private fun FluidBeamApp(
 
     fun refreshMessages() {
         messages = db.listMessages(selected.id)
+    }
+
+    fun makeProgressListener(
+        msgId: Long,
+        direction: String,
+        peerName: String,
+        startedAtMs: Long
+    ): FbProgressListener = object : FbProgressListener {
+        override fun onProgress(file: String, doneBytes: ULong, totalBytes: ULong) {
+            val done = doneBytes.toLong()
+            val total = totalBytes.toLong()
+            val elapsedSec = ((System.currentTimeMillis() - startedAtMs).coerceAtLeast(1L)) / 1000.0
+            val speedMbps = (done / 1_000_000.0) / elapsedSec
+            val etaSec = if (done > 0L && total > done && speedMbps > 0.01) {
+                ((total - done) / 1_000_000.0 / speedMbps).toLong()
+            } else {
+                null
+            }
+            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else -1
+            val shortFile = file.substringAfterLast('/')
+            val statusText = buildString {
+                if (pct >= 0) append("$pct% · ")
+                append("%.1f MB/s".format(speedMbps))
+                append(formatEta(etaSec))
+            }
+            onRunUi {
+                activeTransfer = ActiveTransferUi(
+                    msgId = msgId,
+                    direction = direction,
+                    file = shortFile,
+                    doneBytes = done,
+                    totalBytes = total,
+                    speedMbps = speedMbps,
+                    etaSeconds = etaSec
+                )
+                onUpdateTransferService("$direction $shortFile", statusText, pct)
+            }
+        }
+    }
+
+    fun sendStaged(label: String, stageBlock: () -> List<String>) {
+        val eng = engine ?: return
+        val target = selected
+        val msg = db.addMessage(target.id, true, label, "sending")
+        isSending = true
+        refreshMessages()
+        onStartTransferService("Sending to ${target.name}", label)
+
+        val startedAtMs = System.currentTimeMillis()
+        val listener = makeProgressListener(msg.id, "Sending", target.name, startedAtMs)
+
+        onRunBackground {
+            try {
+                val staged = stageBlock()
+                val res = eng.sendPathsWithProgress(target.addr, staged, listener)
+                val summary = "Sent ${res.files} file(s) (${res.skipped} skipped) · ${"%.1f".format(res.mbPerSec)} MB/s"
+                onRunUi {
+                    db.updateMessageStatus(msg.id, "delivered")
+                    db.addMessage(target.id, false, summary, "info")
+                    activeTransfer = null
+                    isSending = false
+                    refreshMessages()
+                    if (!isReceiving) onStopTransferService()
+                }
+            } catch (t: Throwable) {
+                val errText = t.message ?: "error"
+                val status = if (errText.contains("cancelled", ignoreCase = true)) {
+                    "cancelled"
+                } else {
+                    "failed: $errText"
+                }
+                onRunUi {
+                    db.updateMessageStatus(msg.id, status)
+                    activeTransfer = null
+                    isSending = false
+                    refreshMessages()
+                    if (!isReceiving) onStopTransferService()
+                }
+            }
+        }
+    }
+
+    fun startReceiveLoop() {
+        val eng = engine ?: return
+        if (isReceiving) return
+        val target = selected
+        keepListening.set(true)
+        isReceiving = true
+        onStartTransferService("FluidBeam", "Listening on :53318")
+
+        onRunBackground {
+            while (keepListening.get()) {
+                val waitId = arrayOf(0L)
+                val doneLatch = java.util.concurrent.CountDownLatch(1)
+                onRunUi {
+                    val m = db.addMessage(target.id, false, "Listening on port 53318...", "receiving")
+                    waitId[0] = m.id
+                    refreshMessages()
+                    doneLatch.countDown()
+                }
+                doneLatch.await()
+
+                val startedAtMs = System.currentTimeMillis()
+                val listener = makeProgressListener(waitId[0], "Receiving", target.name, startedAtMs)
+                try {
+                    val event = eng.receiveOnceEvent("0.0.0.0:53318", receiveDir, listener)
+                    onRunUi {
+                        activeTransfer = null
+                        if (event.kind == "text") {
+                            val tag = if (event.isClipboard) "clipboard" else "received"
+                            db.updateMessageStatus(waitId[0], "delivered")
+                            db.addMessage(target.id, false, event.text, tag)
+                        } else {
+                            val summary = "Received ${event.files} file(s) · ${"%.1f".format(event.mbPerSec)} MB/s"
+                            db.updateMessageStatus(waitId[0], "delivered")
+                            db.addMessage(target.id, false, summary, "info")
+                        }
+                        refreshMessages()
+                    }
+                } catch (t: Throwable) {
+                    val errText = t.message ?: "error"
+                    val wasStopped = !keepListening.get() || errText.contains("cancelled", ignoreCase = true)
+                    onRunUi {
+                        activeTransfer = null
+                        db.updateMessageStatus(
+                            waitId[0],
+                            if (wasStopped) "cancelled" else "failed: $errText"
+                        )
+                        refreshMessages()
+                    }
+                    if (wasStopped) break
+                }
+            }
+            onRunUi {
+                isReceiving = false
+                activeTransfer = null
+                if (!isSending) onStopTransferService()
+            }
+        }
+    }
+
+    fun stopReceiveLoop() {
+        keepListening.set(false)
+        engine?.cancelActive()
+    }
+
+    DisposableEffect(engine) {
+        TransferForegroundService.onCancelRequested = {
+            keepListening.set(false)
+            engine?.cancelActive()
+        }
+        onDispose {
+            TransferForegroundService.onCancelRequested = null
+        }
     }
 
     LaunchedEffect(selected.id) {
@@ -141,31 +373,14 @@ private fun FluidBeamApp(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val eng = engine ?: return@rememberLauncherForActivityResult
-        val target = selected
-        val msg = db.addMessage(target.id, true, "Sending ${uris.size} file(s)...", "sending")
-        refreshMessages()
-        onStartTransferService("Sending ${uris.size} file(s) to ${target.name}")
+        sendStaged("Sending ${uris.size} file(s)...") { onStageUris(uris) }
+    }
 
-        onRunBackground {
-            try {
-                val staged = onStageUris(uris)
-                val res = eng.sendPaths(target.addr, staged)
-                val summary = "Sent ${res.files} file(s) (${res.skipped} skipped) · ${"%.1f".format(res.mbPerSec)} MB/s"
-                onRunUi {
-                    db.updateMessageStatus(msg.id, "delivered")
-                    db.addMessage(target.id, false, summary, "info")
-                    refreshMessages()
-                    onStopTransferService()
-                }
-            } catch (t: Throwable) {
-                onRunUi {
-                    db.updateMessageStatus(msg.id, "failed: ${t.message}")
-                    refreshMessages()
-                    onStopTransferService()
-                }
-            }
-        }
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        sendStaged("Sending folder...") { onStageTree(treeUri) }
     }
 
     Scaffold(
@@ -183,36 +398,11 @@ private fun FluidBeamApp(
                 },
                 actions = {
                     TextButton(
-                        enabled = !isReceiving && engine != null,
+                        enabled = engine != null,
                         onClick = {
-                            val eng = engine ?: return@TextButton
-                            val target = selected
-                            isReceiving = true
-                            onStartTransferService("Listening on :53318")
-                            val waitMsg = db.addMessage(target.id, false, "Listening on port 53318...", "receiving")
-                            refreshMessages()
-                            onRunBackground {
-                                try {
-                                    val res = eng.receiveOnce("0.0.0.0:53318", receiveDir)
-                                    val summary = "Received ${res.files} file(s) · ${"%.1f".format(res.mbPerSec)} MB/s"
-                                    onRunUi {
-                                        db.updateMessageStatus(waitMsg.id, "delivered")
-                                        db.addMessage(target.id, false, summary, "info")
-                                        isReceiving = false
-                                        refreshMessages()
-                                        onStopTransferService()
-                                    }
-                                } catch (t: Throwable) {
-                                    onRunUi {
-                                        db.updateMessageStatus(waitMsg.id, "failed: ${t.message}")
-                                        isReceiving = false
-                                        refreshMessages()
-                                        onStopTransferService()
-                                    }
-                                }
-                            }
+                            if (isReceiving) stopReceiveLoop() else startReceiveLoop()
                         }
-                    ) { Text(if (isReceiving) "Listening" else "Receive") }
+                    ) { Text(if (isReceiving) "Stop" else "Receive") }
                     TextButton(onClick = {
                         pairName = selected.name
                         pairAddr = selected.addr
@@ -236,35 +426,96 @@ private fun FluidBeamApp(
             }
             Spacer(Modifier.height(8.dp))
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(messages) { m ->
+                items(messages, key = { it.id }) { m ->
+                    val progress = activeTransfer?.takeIf { it.msgId == m.id }
                     Surface(
                         tonalElevation = if (m.outgoing) 3.dp else 1.dp,
-                        shape = MaterialTheme.shapes.medium
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(Modifier.padding(10.dp)) {
                             Text(if (m.outgoing) "You: ${m.body}" else "${selected.name}: ${m.body}")
-                            Text(m.status, style = MaterialTheme.typography.labelSmall)
+                            if (progress != null && progress.totalBytes > 0L) {
+                                val fraction = (progress.doneBytes.toFloat() / progress.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                val pct = (fraction * 100f).toInt()
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { fraction },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${progress.file} · $pct% · ${"%.1f".format(progress.speedMbps)} MB/s${formatEta(progress.etaSeconds)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(onClick = { engine?.cancelActive() }) {
+                                        Text("Cancel")
+                                    }
+                                }
+                            } else {
+                                Text(m.status, style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
-                    Text("File")
-                }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    enabled = !isSending && engine != null,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    onClick = { filePicker.launch(arrayOf("*/*")) }
+                ) { Text("File") }
+                OutlinedButton(
+                    enabled = !isSending && engine != null,
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    onClick = { folderPicker.launch(null) }
+                ) { Text("Folder") }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("Note or link...") }
+                    placeholder = { Text("Note or link...") },
+                    singleLine = true
                 )
-                Button(onClick = {
-                    if (draft.isNotBlank()) {
-                        db.addMessage(selected.id, true, draft.trim(), "saved")
+                Button(
+                    enabled = draft.isNotBlank(),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    onClick = {
+                        val text = draft.trim()
                         draft = ""
+                        val target = selected
+                        val msg = db.addMessage(target.id, true, text, "sending")
                         refreshMessages()
+                        val eng = engine
+                        if (eng == null) {
+                            db.updateMessageStatus(msg.id, "pending (no core)")
+                            refreshMessages()
+                            return@Button
+                        }
+                        onRunBackground {
+                            try {
+                                eng.sendText(target.addr, text, false)
+                                onRunUi {
+                                    db.updateMessageStatus(msg.id, "delivered")
+                                    refreshMessages()
+                                }
+                            } catch (t: Throwable) {
+                                onRunUi {
+                                    db.updateMessageStatus(msg.id, "pending (offline)")
+                                    refreshMessages()
+                                }
+                            }
+                        }
                     }
-                }) { Text("Send") }
+                ) { Text("Send") }
             }
         }
     }
