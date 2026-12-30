@@ -48,7 +48,9 @@ class TransferForegroundService : Service() {
             }
             else -> {
                 val title = intent?.getStringExtra(EXTRA_TITLE) ?: "FluidBeam"
-                val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Transfer active"
+                val text = intent?.getStringExtra(EXTRA_TEXT)
+                    ?: intent?.getStringExtra(EXTRA_LABEL)
+                    ?: "Transfer active"
                 acquireLocks()
                 startForeground(NOTIF_ID, buildNotification(title, text, -1, 100))
                 return START_NOT_STICKY
@@ -137,13 +139,14 @@ class TransferForegroundService : Service() {
 
         private const val ACTION_START = "com.asif.fluidbeam.action.START"
         private const val ACTION_UPDATE = "com.asif.fluidbeam.action.UPDATE"
-        private const val ACTION_STOP = "com.asif.fluidbeam.action.STOP"
+        const val ACTION_STOP = "com.asif.fluidbeam.action.STOP"
         private const val ACTION_CANCEL = "com.asif.fluidbeam.action.CANCEL"
 
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_TEXT = "text"
         private const val EXTRA_PROGRESS = "progress"
         private const val EXTRA_MAX = "max"
+        const val EXTRA_LABEL = "label"
 
         @Volatile
         var onCancelRequested: (() -> Unit)? = null
