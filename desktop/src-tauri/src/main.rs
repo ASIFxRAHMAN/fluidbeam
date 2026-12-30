@@ -4,27 +4,26 @@ mod db;
 
 use db::{Db, DeviceRecord, MessageRecord};
 use fluidbeam_core::{
-    advertise, default_identity_path, discover, serve, Identity, DEFAULT_PORT, PROTOCOL_VERSION,
+    advertise, default_identity_path, discover, send_files, send_text, serve, Connection,
+    Identity, Progress, DEFAULT_PORT, PROTOCOL_VERSION,
 };
 use serde::Serialize;
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tauri::State;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, State};
 
 struct AppState {
     db: Arc<Db>,
+    identity: Identity,
     fingerprint: String,
     device_name: String,
     receive_dir: PathBuf,
     listening: bool,
     listener_error: Option<String>,
-    // Kept alive so mDNS advertisement stays active for the lifetime of the app.
-    _mdns_guard: MutexGuardPlaceholder,
+    _mdns_guard: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
-
-type MutexGuardPlaceholder = std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>;
 
 #[derive(Serialize)]
 struct StatusInfo {
@@ -44,6 +43,18 @@ struct DiscoveredPeer {
     addr: String,
 }
 
+#[derive(Clone, Serialize)]
+struct ProgressEvent {
+    device_id: i64,
+    msg_id: i64,
+    file: String,
+    done_bytes: u64,
+    total_bytes: u64,
+    speed_mbps: f64,
+    eta_seconds: Option<u64>,
+    active: bool,
+}
+
 fn app_data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
         PathBuf::from(appdata).join("FluidBeam")
@@ -61,6 +72,18 @@ fn default_receive_dir(data_dir: &PathBuf) -> PathBuf {
     } else {
         data_dir.join("received")
     }
+}
+
+fn parse_addr(s: &str) -> Result<SocketAddr, String> {
+    let trimmed = s.trim();
+    let candidate = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:{DEFAULT_PORT}")
+    };
+    candidate
+        .parse::<SocketAddr>()
+        .map_err(|_| format!("invalid address '{trimmed}' (expected host:port)"))
 }
 
 #[tauri::command]
@@ -133,6 +156,193 @@ fn discover_peers() -> Result<Vec<DiscoveredPeer>, String> {
         .collect())
 }
 
+#[tauri::command]
+fn open_receive_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let _ = std::fs::create_dir_all(&state.receive_dir);
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&state.receive_dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn send_text_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: i64,
+    addr: String,
+    text: String,
+) -> Result<MessageRecord, String> {
+    let clean = text.trim().to_string();
+    if clean.is_empty() {
+        return Err("message is empty".to_string());
+    }
+    let msg = state
+        .db
+        .add_message(device_id, true, &clean, "sending")
+        .map_err(|e| e.to_string())?;
+
+    let db = Arc::clone(&state.db);
+    let identity = state.identity.clone();
+    let msg_id = msg.id;
+
+    std::thread::spawn(move || {
+        let result = parse_addr(&addr).and_then(|sock| {
+            let mut conn = Connection::connect(sock, &identity).map_err(|e| e.to_string())?;
+            send_text(&mut conn, &clean, false).map_err(|e| e.to_string())
+        });
+        let status = match result {
+            Ok(()) => "delivered".to_string(),
+            Err(_) => "pending (offline)".to_string(),
+        };
+        let _ = db.update_message_status(msg_id, &status);
+        let _ = app.emit("messages-updated", device_id);
+    });
+
+    Ok(msg)
+}
+
+fn spawn_path_send(
+    app: AppHandle,
+    db: Arc<Db>,
+    identity: Identity,
+    device_id: i64,
+    addr: String,
+    paths: Vec<PathBuf>,
+    label: String,
+) -> Result<MessageRecord, String> {
+    let msg = db
+        .add_message(device_id, true, &label, "sending")
+        .map_err(|e| e.to_string())?;
+    let msg_id = msg.id;
+
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut last_emit = Instant::now() - Duration::from_millis(200);
+
+        let result = parse_addr(&addr).and_then(|sock| {
+            let mut conn = Connection::connect(sock, &identity).map_err(|e| e.to_string())?;
+            let mut cb = |p: &Progress| {
+                if last_emit.elapsed() < Duration::from_millis(120) && p.done_bytes < p.total_bytes {
+                    return;
+                }
+                last_emit = Instant::now();
+                let secs = started.elapsed().as_secs_f64().max(0.001);
+                let speed_mbps = (p.done_bytes as f64 / 1_000_000.0) / secs;
+                let eta_seconds = if p.total_bytes > p.done_bytes && speed_mbps > 0.01 {
+                    Some(((p.total_bytes - p.done_bytes) as f64 / 1_000_000.0 / speed_mbps) as u64)
+                } else {
+                    None
+                };
+                let _ = app.emit(
+                    "transfer-progress",
+                    ProgressEvent {
+                        device_id,
+                        msg_id,
+                        file: p.file.clone(),
+                        done_bytes: p.done_bytes,
+                        total_bytes: p.total_bytes,
+                        speed_mbps,
+                        eta_seconds,
+                        active: true,
+                    },
+                );
+            };
+            send_files(&mut conn, &paths, &mut cb).map_err(|e| e.to_string())
+        });
+
+        let _ = app.emit(
+            "transfer-progress",
+            ProgressEvent {
+                device_id,
+                msg_id,
+                file: String::new(),
+                done_bytes: 0,
+                total_bytes: 0,
+                speed_mbps: 0.0,
+                eta_seconds: None,
+                active: false,
+            },
+        );
+
+        match result {
+            Ok(report) => {
+                let _ = db.update_message_status(msg_id, "delivered");
+                let summary = format!(
+                    "Sent {} file(s) ({} skipped) · {:.1} MB/s",
+                    report.files,
+                    report.skipped,
+                    report.mb_per_sec()
+                );
+                let _ = db.add_message(device_id, false, &summary, "info");
+            }
+            Err(e) => {
+                let _ = db.update_message_status(msg_id, &format!("failed: {e}"));
+            }
+        }
+        let _ = app.emit("messages-updated", device_id);
+    });
+
+    Ok(msg)
+}
+
+#[tauri::command]
+fn pick_and_send_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: i64,
+    addr: String,
+) -> Result<Option<MessageRecord>, String> {
+    let Some(paths) = rfd::FileDialog::new().pick_files() else {
+        return Ok(None);
+    };
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let label = format!("Sending {} file(s)…", paths.len());
+    let msg = spawn_path_send(
+        app,
+        Arc::clone(&state.db),
+        state.identity.clone(),
+        device_id,
+        addr,
+        paths,
+        label,
+    )?;
+    Ok(Some(msg))
+}
+
+#[tauri::command]
+fn pick_and_send_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: i64,
+    addr: String,
+) -> Result<Option<MessageRecord>, String> {
+    let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+        return Ok(None);
+    };
+    let folder_name = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder");
+    let label = format!("Sending folder '{folder_name}'…");
+    let msg = spawn_path_send(
+        app,
+        Arc::clone(&state.db),
+        state.identity.clone(),
+        device_id,
+        addr,
+        vec![folder],
+        label,
+    )?;
+    Ok(Some(msg))
+}
+
 fn main() {
     let data_dir = app_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
@@ -170,6 +380,7 @@ fn main() {
 
     let state = AppState {
         db,
+        identity,
         fingerprint,
         device_name,
         receive_dir,
@@ -187,6 +398,10 @@ fn main() {
             list_messages,
             add_message,
             discover_peers,
+            open_receive_dir,
+            send_text_message,
+            pick_and_send_files,
+            pick_and_send_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FluidBeam Desktop");
