@@ -21,6 +21,26 @@ jobs:
         with:
           workspaces: desktop/src-tauri
 
+
+      - name: Ensure placeholder icon.ico exists
+        shell: pwsh
+        run: |
+          $dir = "desktop/src-tauri/icons"
+          $ico = "$dir/icon.ico"
+          if (-not (Test-Path $ico)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Add-Type -AssemblyName System.Drawing
+            $bmp = New-Object System.Drawing.Bitmap(32, 32)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.Clear([System.Drawing.Color]::FromArgb(15, 23, 42))
+            $g.Dispose()
+            $icon = [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
+            $fs = [System.IO.File]::Create($ico)
+            $icon.Save($fs)
+            $fs.Close()
+            $bmp.Dispose()
+          }
+          
       - name: Build FluidBeam Desktop (release)
         working-directory: desktop/src-tauri
         run: cargo build --release --features tauri/custom-protocol
