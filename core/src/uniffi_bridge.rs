@@ -44,14 +44,14 @@ pub struct FbTransferResult {
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FbError {
-    #[error("{message}")]
-    Message { message: String },
+    #[error("{detail}")]
+    Message { detail: String },
 }
 
 impl From<crate::Error> for FbError {
     fn from(e: crate::Error) -> Self {
         FbError::Message {
-            message: e.to_string(),
+            detail: e.to_string(),
         }
     }
 }
@@ -114,7 +114,7 @@ impl FbEngine {
             code: code.trim().to_uppercase(),
         };
         let raw_json = serde_json::to_string(&wire)
-            .map_err(|e| FbError::Message { message: e.to_string() })?;
+            .map_err(|e| FbError::Message { detail: e.to_string() })?;
         Ok(FbPairingTicket {
             version: wire.version,
             device_name: wire.device_name,
@@ -145,7 +145,7 @@ impl FbEngine {
         paths: Vec<String>,
     ) -> Result<FbTransferResult, FbError> {
         let sock: SocketAddr = addr.parse().map_err(|e| FbError::Message {
-            message: format!("invalid addr {addr}: {e}"),
+            detail: format!("invalid addr {addr}: {e}"),
         })?;
         let mut conn = Connection::connect(sock, &self.identity)?;
         let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
@@ -164,10 +164,10 @@ impl FbEngine {
         dest_dir: String,
     ) -> Result<FbTransferResult, FbError> {
         let listener = TcpListener::bind(&bind_addr).map_err(|e| FbError::Message {
-            message: format!("bind {bind_addr}: {e}"),
+            detail: format!("bind {bind_addr}: {e}"),
         })?;
         let (stream, _) = listener.accept().map_err(|e| FbError::Message {
-            message: format!("accept: {e}"),
+            detail: format!("accept: {e}"),
         })?;
         let mut conn = Connection::accept(stream, &self.identity)?;
         let report = handle_connection(&mut conn, &PathBuf::from(dest_dir), &mut |_| {})?;
@@ -183,11 +183,11 @@ impl FbEngine {
 #[uniffi::export]
 pub fn parse_pairing_ticket(raw: String) -> Result<FbPairingTicket, FbError> {
     let wire: TicketWire = serde_json::from_str(raw.trim()).map_err(|e| FbError::Message {
-        message: format!("invalid ticket json: {e}"),
+        detail: format!("invalid ticket json: {e}"),
     })?;
     if wire.version != 1 {
         return Err(FbError::Message {
-            message: format!("unsupported ticket version {}", wire.version),
+            detail: format!("unsupported ticket version {}", wire.version),
         });
     }
     Ok(FbPairingTicket {
