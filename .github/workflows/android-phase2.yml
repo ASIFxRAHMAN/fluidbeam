@@ -25,6 +25,10 @@ jobs:
           java-version: "17"
 
       - uses: android-actions/setup-android@v3
+        with:
+          ndk-version: "27.2.12479018"
+          build-tools-version: "35.0.0"
+          api-level: 35
 
       - name: Install cargo-ndk and uniffi-bindgen
         run: cargo install --locked cargo-ndk uniffi-bindgen
