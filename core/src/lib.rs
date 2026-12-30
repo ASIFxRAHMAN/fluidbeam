@@ -1089,7 +1089,8 @@ pub fn discover(timeout: Duration) -> Result<Vec<Peer>> {
 }
 
 // ---------------------------------------------------------------- tests
-
+mod uniffi_bridge;
+uniffi::setup_scaffolding!();
 #[cfg(test)]
 mod tests {
     use super::*;
