@@ -19,6 +19,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DEFAULT_PORT: u16 = 53318;
 pub const SERVICE_TYPE: &str = "_fluidbeam._tcp.local.";
@@ -353,6 +354,11 @@ enum Control {
     Error {
         message: String,
     },
+    Text {
+        text: String,
+        #[serde(default)]
+        is_clipboard: bool,
+    },
 }
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -520,6 +526,16 @@ pub fn send_files(
     paths: &[PathBuf],
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<TransferReport> {
+    let never = AtomicBool::new(false);
+    send_files_with_cancel(conn, paths, progress, &never)
+}
+
+pub fn send_files_with_cancel(
+    conn: &mut Connection,
+    paths: &[PathBuf],
+    progress: &mut dyn FnMut(&Progress),
+    cancel: &AtomicBool,
+) -> Result<TransferReport> {
     let started = Instant::now();
     let local = build_manifest(paths)?;
     let entries: Vec<ManifestEntry> = local.iter().map(|f| f.entry.clone()).collect();
@@ -566,6 +582,12 @@ pub fn send_files(
             if bitmap_get(&resume.bitmap, chunk) {
                 continue;
             }
+            if cancel.load(Ordering::Relaxed) {
+                let _ = conn.send_control(&Control::Error {
+                    message: "cancelled".into(),
+                });
+                return err("cancelled");
+            }
             let len = chunk_len(file.entry.size, chunk) as usize;
             src.seek(SeekFrom::Start(chunk * CHUNK_SIZE))?;
             src.read_exact(&mut buf[..len])?;
@@ -596,12 +618,15 @@ pub fn send_files(
     }
 }
 
-fn chunk_len(size: u64, chunk: u64) -> u64 {
-    let start = chunk * CHUNK_SIZE;
-    if start >= size {
-        0
-    } else {
-        (size - start).min(CHUNK_SIZE)
+pub fn send_text(conn: &mut Connection, text: &str, is_clipboard: bool) -> Result<()> {
+    conn.send_control(&Control::Text {
+        text: text.to_string(),
+        is_clipboard,
+    })?;
+    match conn.recv_control()? {
+        Control::Complete { .. } => Ok(()),
+        Control::Error { message } => err(format!("receiver error: {message}")),
+        other => err(format!("unexpected reply: {other:?}")),
     }
 }
 
@@ -641,11 +666,40 @@ struct Receiving {
 }
 
 /// Handle one connection: either a file transfer or a speed test.
+#[derive(Debug, Clone)]
+pub enum IncomingEvent {
+    Files(TransferReport),
+    Text { text: String, is_clipboard: bool },
+}
+
+/// Handle one connection: file transfer, text/link message, or speed test.
 pub fn handle_connection(
     conn: &mut Connection,
     dest_dir: &Path,
     progress: &mut dyn FnMut(&Progress),
 ) -> Result<TransferReport> {
+    let never = AtomicBool::new(false);
+    match handle_connection_event(conn, dest_dir, progress, &never)? {
+        IncomingEvent::Files(report) => Ok(report),
+        IncomingEvent::Text { text, is_clipboard } => {
+            let tag = if is_clipboard { "clipboard" } else { "text" };
+            println!("  [{tag}] {text}");
+            Ok(TransferReport {
+                files: 0,
+                skipped: 0,
+                bytes_moved: text.len() as u64,
+                elapsed: Duration::ZERO,
+            })
+        }
+    }
+}
+
+pub fn handle_connection_event(
+    conn: &mut Connection,
+    dest_dir: &Path,
+    progress: &mut dyn FnMut(&Progress),
+    cancel: &AtomicBool,
+) -> Result<IncomingEvent> {
     match conn.recv_control()? {
         Control::Manifest {
             protocol,
@@ -664,18 +718,29 @@ pub fn handle_connection(
                 });
                 return err(format!("unsupported chunk size {chunk_size}"));
             }
-            receive_files(conn, dest_dir, files, progress)
+            Ok(IncomingEvent::Files(receive_files_with_cancel(
+                conn, dest_dir, files, progress, cancel,
+            )?))
         }
-        Control::SpeedStart { bytes } => receive_speedtest(conn, bytes),
+        Control::Text { text, is_clipboard } => {
+            conn.send_control(&Control::Complete {
+                received: 0,
+                skipped: 0,
+                bytes: text.len() as u64,
+            })?;
+            Ok(IncomingEvent::Text { text, is_clipboard })
+        }
+        Control::SpeedStart { bytes } => Ok(IncomingEvent::Files(receive_speedtest(conn, bytes)?)),
         other => err(format!("unexpected first message: {other:?}")),
     }
 }
 
-fn receive_files(
+fn receive_files_with_cancel(
     conn: &mut Connection,
     dest_dir: &Path,
     files: Vec<ManifestEntry>,
     progress: &mut dyn FnMut(&Progress),
+    cancel: &AtomicBool,
 ) -> Result<TransferReport> {
     let started = Instant::now();
     fs::create_dir_all(dest_dir)?;
@@ -785,6 +850,12 @@ fn receive_files(
         let (kind, payload) = conn.recv_framed()?;
         match kind {
             KIND_CHUNK => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = conn.send_control(&Control::Error {
+                        message: "cancelled".into(),
+                    });
+                    return err("cancelled");
+                }
                 if payload.len() < 12 {
                     return err("short chunk frame");
                 }
