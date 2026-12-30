@@ -47,11 +47,14 @@ jobs:
         run: |
           mkdir -p android/keystore
           printf '%s' "$KS_B64" | tr -d '\n\r ' | base64 -d > android/keystore/release.jks
-
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
       - name: Assemble signed release APK
         working-directory: android
         env:
-          FLUIDBEAM_STORE_FILE: keystore/release.jks
+          FLUIDBEAM_STORE_FILE: ${{ github.workspace }}/android/keystore/release.jks
           FLUIDBEAM_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           FLUIDBEAM_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           FLUIDBEAM_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
