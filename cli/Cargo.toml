@@ -1,0 +1,13 @@
+[package]
+name = "fluidbeam-cli"
+version = "0.1.0"
+edition = "2021"
+description = "FluidBeam command-line harness for the Phase 1 core engine"
+publish = false
+
+[[bin]]
+name = "fluidbeam"
+path = "src/main.rs"
+
+[dependencies]
+fluidbeam-core = { path = "../core" }
