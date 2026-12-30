@@ -1,0 +1,40 @@
+# Secrets — never commit (public repo)
+*.keystore
+*.jks
+keystore.properties
+signing.properties
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+secrets.*
+credentials.*
+
+# Rust
+target/
+**/target/
+Cargo.lock.orig
+
+# Android / Gradle
+.gradle/
+**/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Tauri / Node
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+*.swp
