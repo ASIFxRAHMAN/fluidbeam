@@ -7,12 +7,15 @@ use fluidbeam_core::{
     advertise, default_identity_path, discover, send_files, send_text, serve, Connection,
     Identity, Progress, DEFAULT_PORT, PROTOCOL_VERSION,
 };
+use qrcode::{render::svg, QrCode};
 use serde::Serialize;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 struct AppState {
     db: Arc<Db>,
@@ -41,6 +44,17 @@ struct StatusInfo {
 struct DiscoveredPeer {
     name: String,
     addr: String,
+}
+
+#[derive(Serialize)]
+struct PairingTicketInfo {
+    device_name: String,
+    host: String,
+    port: u16,
+    fingerprint: String,
+    code: String,
+    raw_json: String,
+    qr_svg: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -86,6 +100,35 @@ fn parse_addr(s: &str) -> Result<SocketAddr, String> {
         .map_err(|_| format!("invalid address '{trimmed}' (expected host:port)"))
 }
 
+fn local_lan_ip() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_unspecified() && !ip.is_loopback() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+fn generate_pairing_code() -> String {
+    const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut out = String::with_capacity(6);
+    for _ in 0..6 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let idx = ((seed >> 32) as usize) % CHARS.len();
+        out.push(CHARS[idx] as char);
+    }
+    out
+}
+
 #[tauri::command]
 fn get_status(state: State<'_, AppState>) -> StatusInfo {
     let device_count = state.db.list_devices().map(|d| d.len()).unwrap_or(0);
@@ -99,6 +142,37 @@ fn get_status(state: State<'_, AppState>) -> StatusInfo {
         listener_error: state.listener_error.clone(),
         device_count,
     }
+}
+
+#[tauri::command]
+fn get_pairing_ticket(state: State<'_, AppState>) -> Result<PairingTicketInfo, String> {
+    let host = local_lan_ip();
+    let code = generate_pairing_code();
+    let payload = serde_json::json!({
+        "device_name": state.device_name,
+        "host": host,
+        "port": DEFAULT_PORT,
+        "fingerprint": state.fingerprint,
+        "code": code,
+    });
+    let raw_json = payload.to_string();
+    let qr = QrCode::new(raw_json.as_bytes()).map_err(|e| e.to_string())?;
+    let qr_svg = qr
+        .render::<svg::Color>()
+        .min_dimensions(220, 220)
+        .dark_color(svg::Color("#0f172a"))
+        .light_color(svg::Color("#ffffff"))
+        .build();
+
+    Ok(PairingTicketInfo {
+        device_name: state.device_name.clone(),
+        host,
+        port: DEFAULT_PORT,
+        fingerprint: state.fingerprint.clone(),
+        code,
+        raw_json,
+        qr_svg,
+    })
 }
 
 #[tauri::command]
@@ -391,8 +465,55 @@ fn main() {
 
     tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            let show_item = MenuItem::with_id(app, "show", "Show FluidBeam", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("FluidBeam (listening)")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_pairing_ticket,
             list_devices,
             upsert_device,
             list_messages,
