@@ -1,0 +1,32 @@
+name: Desktop Windows Build
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "desktop/**"
+      - "core/**"
+      - ".github/workflows/desktop-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-desktop-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Build FluidBeam Desktop (release)
+        working-directory: desktop/src-tauri
+        run: cargo build --release --features tauri/custom-protocol
+
+      - name: Upload fluidbeam-desktop.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluidbeam-desktop-windows
+          path: desktop/src-tauri/target/release/fluidbeam-desktop.exe
