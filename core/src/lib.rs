@@ -630,6 +630,15 @@ pub fn send_text(conn: &mut Connection, text: &str, is_clipboard: bool) -> Resul
     }
 }
 
+fn chunk_len(size: u64, chunk: u64) -> u64 {
+    let start = chunk * CHUNK_SIZE;
+    if start >= size {
+        0
+    } else {
+        (size - start).min(CHUNK_SIZE)
+    }
+}
+
 // ---------------------------------------------------------------- receiver
 
 #[derive(Debug, Serialize, Deserialize)]
