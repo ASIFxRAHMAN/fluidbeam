@@ -67,6 +67,12 @@ jobs:
             gradle assembleRelease --no-daemon
           fi
 
+      - name: Verify signed APK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS=$(ls -d "$SDK_DIR/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk
+          "$BUILD_TOOLS/aapt2" dump badging android/app/build/outputs/apk/release/app-release.apk | head -n 25
       - name: Upload signed APK
         uses: actions/upload-artifact@v7
         with:
