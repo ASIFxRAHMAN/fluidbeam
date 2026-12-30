@@ -18,7 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import uniffi.fluidbeam_core.FbEngine
-import uniffi.fluidbeam_core.parsePairingTicket
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -298,10 +298,15 @@ private fun FluidBeamApp(
                     val finalAddr: String
                     val finalFp: String
                     if (pairTicket.isNotBlank()) {
-                        val parsed = runCatching { parsePairingTicket(pairTicket) }.getOrNull()
-                        finalName = parsed?.deviceName ?: pairName.trim()
-                        finalAddr = parsed?.let { "${it.host}:${it.port}" } ?: pairAddr.trim()
-                        finalFp = parsed?.fingerprint.orEmpty()
+                        val json = runCatching { JSONObject(pairTicket.trim()) }.getOrNull()
+                        finalName = json?.optString("device_name")?.ifBlank { null }
+                            ?: json?.optString("deviceName")?.ifBlank { null }
+                            ?: pairName.trim().ifEmpty { "Asif's PC" }
+                        val host = json?.optString("host")?.ifBlank { null }
+                            ?: json?.optString("ip")?.ifBlank { null }
+                        val port = json?.optInt("port", 53318) ?: 53318
+                        finalAddr = if (host != null) "$host:$port" else pairAddr.trim()
+                        finalFp = json?.optString("fingerprint").orEmpty()
                     } else {
                         finalName = pairName.trim().ifEmpty { "Asif's PC" }
                         finalAddr = pairAddr.trim()
