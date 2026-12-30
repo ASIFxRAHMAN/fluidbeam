@@ -181,7 +181,10 @@
           <div id="peer-name" style="font-weight:600;">Select a device</div>
           <div id="peer-addr" class="sub"></div>
         </div>
-        <button id="btn-open-dir">Downloads</button>
+        <div style="display:flex;gap:8px;">
+          <button id="btn-pair-qr">Pair QR</button>
+          <button id="btn-open-dir">Downloads</button>
+        </div>
       </header>
 
       <section id="messages" class="messages"></section>
@@ -207,6 +210,20 @@
         <div style="display:flex;gap:8px;justify-content:flex-end;">
           <button id="m-cancel">Cancel</button>
           <button id="m-save" class="primary">Save</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="qr-modal" class="modal-bg">
+      <div class="modal" style="align-items:center;text-align:center;">
+        <div style="font-weight:600;">Pair Phone with This PC</div>
+        <div id="qr-box" style="background:#fff;padding:10px;border-radius:8px;line-height:0;"></div>
+        <div id="qr-code" style="font-size:20px;font-weight:700;letter-spacing:3px;"></div>
+        <div id="qr-meta" class="sub" style="margin:0;"></div>
+        <div style="display:flex;gap:8px;justify-content:center;width:100%;">
+          <button id="qr-refresh">New Code</button>
+          <button id="qr-copy">Copy JSON</button>
+          <button id="qr-close" class="primary">Done</button>
         </div>
       </div>
     </div>
@@ -351,6 +368,30 @@
         await loadDevices(id);
       };
 
+      let lastTicketJson = "";
+      const qrModal = document.getElementById("qr-modal");
+
+      async function showPairingQr() {
+        const ticket = await invoke("get_pairing_ticket");
+        lastTicketJson = ticket.raw_json;
+        document.getElementById("qr-box").innerHTML = ticket.qr_svg;
+        document.getElementById("qr-code").textContent = ticket.code;
+        document.getElementById("qr-meta").innerHTML =
+          `${ticket.device_name} · ${ticket.host}:${ticket.port}<br>FP: ${ticket.fingerprint.slice(0, 16)}…`;
+        qrModal.classList.add("show");
+      }
+
+      document.getElementById("btn-pair-qr").onclick = showPairingQr;
+      document.getElementById("qr-refresh").onclick = showPairingQr;
+      document.getElementById("qr-close").onclick = () => qrModal.classList.remove("show");
+      document.getElementById("qr-copy").onclick = async () => {
+        if (!lastTicketJson) return;
+        await navigator.clipboard.writeText(lastTicketJson);
+        const btn = document.getElementById("qr-copy");
+        btn.textContent = "Copied!";
+        setTimeout(() => (btn.textContent = "Copy JSON"), 1200);
+      };
+      
       window.addEventListener("DOMContentLoaded", async () => {
         await loadStatus();
         await loadDevices();
