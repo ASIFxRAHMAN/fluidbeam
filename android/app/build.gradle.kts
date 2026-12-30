@@ -17,7 +17,7 @@ android {
 
     defaultConfig {
         applicationId = "com.asif.fluidbeam"
-        minSdk = 29 // Android 10+; scope targets Android 11+ devices cleanly
+        minSdk = 30 // Android 10+; scope targets Android 11+ devices cleanly
         targetSdk = 35
         versionCode = 1
         versionName = "0.2.0-phase2"
