@@ -1,13 +1,15 @@
 use crate::{
-    advertise, default_identity_path, discover, fingerprint_of, handle_connection, send_files,
-    Connection, Identity, DEFAULT_PORT,
+    advertise, default_identity_path, discover, fingerprint_of, handle_connection_event,
+    send_files_with_cancel, send_text as core_send_text, Connection, Identity, IncomingEvent,
+    Progress, DEFAULT_PORT,
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FbTrustLevel {
@@ -42,6 +44,23 @@ pub struct FbTransferResult {
     pub mb_per_sec: f64,
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FbIncomingEvent {
+    /// "files" or "text"
+    pub kind: String,
+    pub files: u64,
+    pub skipped: u64,
+    pub bytes_moved: u64,
+    pub mb_per_sec: f64,
+    pub text: String,
+    pub is_clipboard: bool,
+}
+
+#[uniffi::export(callback_interface)]
+pub trait FbProgressListener: Send + Sync {
+    fn on_progress(&self, file: String, done_bytes: u64, total_bytes: u64);
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FbError {
     #[error("{detail}")]
@@ -71,6 +90,21 @@ struct TicketWire {
 pub struct FbEngine {
     identity: Identity,
     daemon: Mutex<Option<mdns_sd::ServiceDaemon>>,
+    cancel_flag: AtomicBool,
+}
+
+fn throttled_progress<'a>(
+    listener: &'a dyn FbProgressListener,
+) -> impl FnMut(&Progress) + 'a {
+    let mut last_emit = Instant::now() - Duration::from_millis(200);
+    move |p: &Progress| {
+        let now = Instant::now();
+        let is_done = p.total_bytes > 0 && p.done_bytes >= p.total_bytes;
+        if is_done || now.duration_since(last_emit) >= Duration::from_millis(100) {
+            last_emit = now;
+            listener.on_progress(p.file.clone(), p.done_bytes, p.total_bytes);
+        }
+    }
 }
 
 #[uniffi::export]
@@ -89,11 +123,16 @@ impl FbEngine {
         Ok(Arc::new(Self {
             identity,
             daemon: Mutex::new(daemon),
+            cancel_flag: AtomicBool::new(false),
         }))
     }
 
     pub fn fingerprint(&self) -> String {
         self.identity.fingerprint()
+    }
+
+    pub fn cancel_active(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
     pub fn make_pairing_ticket(
@@ -139,17 +178,54 @@ impl FbEngine {
             .collect())
     }
 
+    pub fn send_text(
+        &self,
+        addr: String,
+        text: String,
+        is_clipboard: bool,
+    ) -> Result<(), FbError> {
+        let sock: SocketAddr = addr.parse().map_err(|e| FbError::Message {
+            detail: format!("invalid addr {addr}: {e}"),
+        })?;
+        let mut conn = Connection::connect(sock, &self.identity)?;
+        core_send_text(&mut conn, &text, is_clipboard)?;
+        Ok(())
+    }
+
     pub fn send_paths(
         &self,
         addr: String,
         paths: Vec<String>,
     ) -> Result<FbTransferResult, FbError> {
+        self.cancel_flag.store(false, Ordering::SeqCst);
         let sock: SocketAddr = addr.parse().map_err(|e| FbError::Message {
             detail: format!("invalid addr {addr}: {e}"),
         })?;
         let mut conn = Connection::connect(sock, &self.identity)?;
         let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        let report = send_files(&mut conn, &path_bufs, &mut |_| {})?;
+        let report = send_files_with_cancel(&mut conn, &path_bufs, &mut |_| {}, &self.cancel_flag)?;
+        Ok(FbTransferResult {
+            files: report.files as u64,
+            skipped: report.skipped as u64,
+            bytes_moved: report.bytes_moved,
+            mb_per_sec: report.mb_per_sec(),
+        })
+    }
+
+    pub fn send_paths_with_progress(
+        &self,
+        addr: String,
+        paths: Vec<String>,
+        listener: Box<dyn FbProgressListener>,
+    ) -> Result<FbTransferResult, FbError> {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        let sock: SocketAddr = addr.parse().map_err(|e| FbError::Message {
+            detail: format!("invalid addr {addr}: {e}"),
+        })?;
+        let mut conn = Connection::connect(sock, &self.identity)?;
+        let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let mut cb = throttled_progress(listener.as_ref());
+        let report = send_files_with_cancel(&mut conn, &path_bufs, &mut cb, &self.cancel_flag)?;
         Ok(FbTransferResult {
             files: report.files as u64,
             skipped: report.skipped as u64,
@@ -163,6 +239,7 @@ impl FbEngine {
         bind_addr: String,
         dest_dir: String,
     ) -> Result<FbTransferResult, FbError> {
+        self.cancel_flag.store(false, Ordering::SeqCst);
         let listener = TcpListener::bind(&bind_addr).map_err(|e| FbError::Message {
             detail: format!("bind {bind_addr}: {e}"),
         })?;
@@ -170,13 +247,69 @@ impl FbEngine {
             detail: format!("accept: {e}"),
         })?;
         let mut conn = Connection::accept(stream, &self.identity)?;
-        let report = handle_connection(&mut conn, &PathBuf::from(dest_dir), &mut |_| {})?;
-        Ok(FbTransferResult {
-            files: report.files as u64,
-            skipped: report.skipped as u64,
-            bytes_moved: report.bytes_moved,
-            mb_per_sec: report.mb_per_sec(),
-        })
+        let event = handle_connection_event(
+            &mut conn,
+            &PathBuf::from(dest_dir),
+            &mut |_| {},
+            &self.cancel_flag,
+        )?;
+        match event {
+            IncomingEvent::Files(report) => Ok(FbTransferResult {
+                files: report.files as u64,
+                skipped: report.skipped as u64,
+                bytes_moved: report.bytes_moved,
+                mb_per_sec: report.mb_per_sec(),
+            }),
+            IncomingEvent::Text { text, .. } => Ok(FbTransferResult {
+                files: 0,
+                skipped: 0,
+                bytes_moved: text.len() as u64,
+                mb_per_sec: 0.0,
+            }),
+        }
+    }
+
+    pub fn receive_once_event(
+        &self,
+        bind_addr: String,
+        dest_dir: String,
+        progress: Box<dyn FbProgressListener>,
+    ) -> Result<FbIncomingEvent, FbError> {
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        let listener = TcpListener::bind(&bind_addr).map_err(|e| FbError::Message {
+            detail: format!("bind {bind_addr}: {e}"),
+        })?;
+        let (stream, _) = listener.accept().map_err(|e| FbError::Message {
+            detail: format!("accept: {e}"),
+        })?;
+        let mut conn = Connection::accept(stream, &self.identity)?;
+        let mut cb = throttled_progress(progress.as_ref());
+        let event = handle_connection_event(
+            &mut conn,
+            &PathBuf::from(dest_dir),
+            &mut cb,
+            &self.cancel_flag,
+        )?;
+        match event {
+            IncomingEvent::Files(report) => Ok(FbIncomingEvent {
+                kind: "files".to_string(),
+                files: report.files as u64,
+                skipped: report.skipped as u64,
+                bytes_moved: report.bytes_moved,
+                mb_per_sec: report.mb_per_sec(),
+                text: String::new(),
+                is_clipboard: false,
+            }),
+            IncomingEvent::Text { text, is_clipboard } => Ok(FbIncomingEvent {
+                kind: "text".to_string(),
+                files: 0,
+                skipped: 0,
+                bytes_moved: text.len() as u64,
+                mb_per_sec: 0.0,
+                text,
+                is_clipboard,
+            }),
+        }
     }
 }
 
