@@ -1,0 +1,38 @@
+name: Pipeline check
+
+# Proves the free public-repo build pipeline end to end before real code:
+# a Linux runner and a Windows runner each produce a downloadable artifact.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  linux-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create placeholder artifact
+        run: |
+          mkdir -p out
+          echo "FluidBeam pipeline check — Linux runner OK" > out/pipeline-check-linux.txt
+          date -u >> out/pipeline-check-linux.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-check-linux
+          path: out/pipeline-check-linux.txt
+
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create placeholder artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          "FluidBeam pipeline check — Windows runner OK" | Out-File out/pipeline-check-windows.txt
+          (Get-Date).ToUniversalTime().ToString("o") | Out-File -Append out/pipeline-check-windows.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pipeline-check-windows
+          path: out/pipeline-check-windows.txt
