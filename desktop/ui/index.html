@@ -5,60 +5,375 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>FluidBeam</title>
     <style>
+      :root {
+        --bg: #0f172a;
+        --panel: #1e293b;
+        --panel-2: #0b1220;
+        --border: #334155;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --accent: #3b82f6;
+        --ok: #4ade80;
+        --err: #f87171;
+      }
+      * { box-sizing: border-box; }
       body {
         margin: 0;
         font-family: "Segoe UI", system-ui, sans-serif;
-        background: #0f172a;
-        color: #e2e8f0;
+        background: var(--bg);
+        color: var(--text);
+        height: 100vh;
         display: flex;
+        overflow: hidden;
+      }
+      .sidebar {
+        width: 260px;
+        background: var(--panel-2);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        padding: 14px;
+        gap: 10px;
+      }
+      .brand { font-size: 16px; font-weight: 600; }
+      .sub { font-size: 11px; color: var(--muted); line-height: 1.4; }
+      .ok { color: var(--ok); }
+      .err { color: var(--err); }
+      .devices { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+      .device-btn {
+        text-align: left;
+        background: transparent;
+        border: 1px solid transparent;
+        color: var(--text);
+        padding: 9px 10px;
+        border-radius: 8px;
+        cursor: pointer;
+      }
+      .device-btn:hover { background: var(--panel); }
+      .device-btn.active { background: var(--panel); border-color: var(--accent); }
+      .device-name { font-size: 13px; font-weight: 600; }
+      .device-addr { font-size: 11px; color: var(--muted); }
+      .side-actions { display: flex; gap: 6px; }
+      .main { flex: 1; display: flex; flex-direction: column; }
+      .topbar {
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .messages {
+        flex: 1;
+        overflow-y: auto;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .bubble {
+        max-width: 72%;
+        padding: 9px 12px;
+        border-radius: 10px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        align-self: flex-start;
+        word-break: break-word;
+      }
+      .bubble.out {
+        align-self: flex-end;
+        background: #1d4ed8;
+        border-color: #2563eb;
+      }
+      .bubble-meta { font-size: 10px; color: #cbd5e1; margin-top: 4px; opacity: 0.85; }
+      .progress-wrap {
+        margin: 0 16px 8px 16px;
+        padding: 8px 12px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        display: none;
+      }
+      .progress-wrap.show { display: block; }
+      .bar-bg {
+        height: 6px;
+        background: #334155;
+        border-radius: 999px;
+        overflow: hidden;
+        margin-top: 6px;
+      }
+      .bar-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--accent);
+        transition: width 0.1s linear;
+      }
+      .composer {
+        padding: 12px 16px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      input[type="text"] {
+        flex: 1;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        color: var(--text);
+        padding: 9px 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        outline: none;
+      }
+      input[type="text"]:focus { border-color: var(--accent); }
+      button {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        color: var(--text);
+        padding: 8px 12px;
+        border-radius: 8px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      button:hover { border-color: #64748b; }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+        font-weight: 600;
+      }
+      .modal-bg {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.6);
+        display: none;
         align-items: center;
         justify-content: center;
-        height: 100vh;
       }
-      .card {
-        background: #1e293b;
-        padding: 24px 32px;
+      .modal-bg.show { display: flex; }
+      .modal {
+        width: 340px;
+        background: var(--panel);
+        border: 1px solid var(--border);
         border-radius: 12px;
-        border: 1px solid #334155;
-        min-width: 360px;
-      }
-      .muted {
-        color: #94a3b8;
-        font-size: 13px;
-        margin-top: 6px;
-        line-height: 1.5;
-      }
-      .ok {
-        color: #4ade80;
-      }
-      .err {
-        color: #f87171;
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
       }
     </style>
   </head>
   <body>
-    <div class="card">
-      <h2 style="margin: 0 0 8px 0;">FluidBeam Desktop</h2>
-      <div id="status" class="muted">Starting core…</div>
+    <aside class="sidebar">
+      <div>
+        <div class="brand">FluidBeam</div>
+        <div id="core-status" class="sub">Starting core…</div>
+      </div>
+      <div id="device-list" class="devices"></div>
+      <div class="side-actions">
+        <button id="btn-add-device" style="flex:1;">+ Device</button>
+        <button id="btn-discover" style="flex:1;">Discover</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <div id="peer-name" style="font-weight:600;">Select a device</div>
+          <div id="peer-addr" class="sub"></div>
+        </div>
+        <button id="btn-open-dir">Downloads</button>
+      </header>
+
+      <section id="messages" class="messages"></section>
+
+      <div id="progress-wrap" class="progress-wrap">
+        <div id="progress-label" class="sub" style="margin:0;color:var(--text);"></div>
+        <div class="bar-bg"><div id="progress-fill" class="bar-fill"></div></div>
+      </div>
+
+      <footer class="composer">
+        <button id="btn-file">File</button>
+        <button id="btn-folder">Folder</button>
+        <input id="draft" type="text" placeholder="Type a note or link and press Enter…" />
+        <button id="btn-send" class="primary">Send</button>
+      </footer>
+    </main>
+
+    <div id="add-modal" class="modal-bg">
+      <div class="modal">
+        <div style="font-weight:600;">Add / Update Device</div>
+        <input id="m-name" type="text" placeholder="Device name (e.g. vivo V23e)" />
+        <input id="m-addr" type="text" placeholder="IP:Port (e.g. 192.168.0.20:53318)" />
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button id="m-cancel">Cancel</button>
+          <button id="m-save" class="primary">Save</button>
+        </div>
+      </div>
     </div>
+
     <script>
-      window.addEventListener("DOMContentLoaded", async () => {
-        const el = document.getElementById("status");
-        try {
-          const info = await window.__TAURI__.core.invoke("get_status");
-          const stateHtml = info.listening
-            ? `<span class="ok">Listening on :${info.port}</span>`
-            : `<span class="err">Listener error: ${info.listener_error || "unknown"}</span>`;
-          el.innerHTML = [
-            `Device: <b>${info.device_name}</b>`,
-            `ID: <code>${info.fingerprint.slice(0, 12)}…</code>`,
-            `Protocol v${info.protocol_version} · ${stateHtml}`,
-            `Devices in DB: ${info.device_count}`,
-            `Saving to: <code>${info.receive_dir}</code>`,
-          ].join("<br>");
-        } catch (err) {
-          el.textContent = "Error: " + err;
+      const { invoke } = window.__TAURI__.core;
+      const { listen } = window.__TAURI__.event;
+
+      let devices = [];
+      let selected = null;
+
+      function fmtEta(sec) {
+        if (!sec || sec <= 0) return "";
+        if (sec >= 60) return ` · ${Math.floor(sec / 60)}m ${sec % 60}s left`;
+        return ` · ${sec}s left`;
+      }
+
+      async function loadStatus() {
+        const info = await invoke("get_status");
+        const stateHtml = info.listening
+          ? `<span class="ok">Listening :${info.port}</span>`
+          : `<span class="err">Port error</span>`;
+        document.getElementById("core-status").innerHTML =
+          `${info.device_name} · ${stateHtml}<br>ID: ${info.fingerprint.slice(0, 10)}…`;
+      }
+
+      async function loadDevices(keepId) {
+        devices = await invoke("list_devices");
+        const targetId = keepId ?? selected?.id ?? devices[0]?.id;
+        selected = devices.find((d) => d.id === targetId) || devices[0] || null;
+        renderDevices();
+        updateHeader();
+        await loadMessages();
+      }
+
+      function renderDevices() {
+        const list = document.getElementById("device-list");
+        list.innerHTML = "";
+        for (const d of devices) {
+          const btn = document.createElement("button");
+          btn.className = "device-btn" + (selected && d.id === selected.id ? " active" : "");
+          btn.innerHTML = `<div class="device-name"></div><div class="device-addr"></div>`;
+          btn.querySelector(".device-name").textContent = d.name;
+          btn.querySelector(".device-addr").textContent = d.addr;
+          btn.onclick = async () => {
+            selected = d;
+            renderDevices();
+            updateHeader();
+            await loadMessages();
+          };
+          list.appendChild(btn);
         }
+      }
+
+      function updateHeader() {
+        document.getElementById("peer-name").textContent = selected ? selected.name : "No device";
+        document.getElementById("peer-addr").textContent = selected ? selected.addr : "";
+      }
+
+      async function loadMessages() {
+        const wrap = document.getElementById("messages");
+        wrap.innerHTML = "";
+        if (!selected) return;
+        const msgs = await invoke("list_messages", { deviceId: selected.id });
+        for (const m of msgs) {
+          const div = document.createElement("div");
+          div.className = "bubble" + (m.outgoing ? " out" : "");
+          const body = document.createElement("div");
+          body.textContent = m.body;
+          const meta = document.createElement("div");
+          meta.className = "bubble-meta";
+          meta.textContent = m.status;
+          div.appendChild(body);
+          div.appendChild(meta);
+          wrap.appendChild(div);
+        }
+        wrap.scrollTop = wrap.scrollHeight;
+      }
+
+      async function sendDraft() {
+        if (!selected) return;
+        const input = document.getElementById("draft");
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = "";
+        await invoke("send_text_message", {
+          deviceId: selected.id,
+          addr: selected.addr,
+          text,
+        });
+        await loadMessages();
+      }
+
+      document.getElementById("btn-send").onclick = sendDraft;
+      document.getElementById("draft").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") sendDraft();
+      });
+
+      document.getElementById("btn-file").onclick = async () => {
+        if (!selected) return;
+        await invoke("pick_and_send_files", { deviceId: selected.id, addr: selected.addr });
+        await loadMessages();
+      };
+
+      document.getElementById("btn-folder").onclick = async () => {
+        if (!selected) return;
+        await invoke("pick_and_send_folder", { deviceId: selected.id, addr: selected.addr });
+        await loadMessages();
+      };
+
+      document.getElementById("btn-open-dir").onclick = () => invoke("open_receive_dir");
+
+      document.getElementById("btn-discover").onclick = async () => {
+        const btn = document.getElementById("btn-discover");
+        btn.textContent = "Scanning…";
+        btn.disabled = true;
+        try {
+          const peers = await invoke("discover_peers");
+          for (const p of peers) {
+            await invoke("upsert_device", { name: p.name, addr: p.addr });
+          }
+          await loadDevices();
+        } finally {
+          btn.textContent = "Discover";
+          btn.disabled = false;
+        }
+      };
+
+      const modal = document.getElementById("add-modal");
+      document.getElementById("btn-add-device").onclick = () => {
+        document.getElementById("m-name").value = selected ? selected.name : "vivo V23e";
+        document.getElementById("m-addr").value = selected ? selected.addr : "192.168.0.20:53318";
+        modal.classList.add("show");
+      };
+      document.getElementById("m-cancel").onclick = () => modal.classList.remove("show");
+      document.getElementById("m-save").onclick = async () => {
+        const name = document.getElementById("m-name").value.trim();
+        const addr = document.getElementById("m-addr").value.trim();
+        if (!name || !addr) return;
+        const id = await invoke("upsert_device", { name, addr });
+        modal.classList.remove("show");
+        await loadDevices(id);
+      };
+
+      window.addEventListener("DOMContentLoaded", async () => {
+        await loadStatus();
+        await loadDevices();
+
+        await listen("messages-updated", async (event) => {
+          if (selected && event.payload === selected.id) {
+            await loadMessages();
+          }
+        });
+
+        await listen("transfer-progress", (event) => {
+          const p = event.payload;
+          const wrap = document.getElementById("progress-wrap");
+          if (!p.active) {
+            wrap.classList.remove("show");
+            return;
+          }
+          wrap.classList.add("show");
+          const pct = p.total_bytes > 0 ? Math.min(100, Math.floor((p.done_bytes * 100) / p.total_bytes)) : 0;
+          document.getElementById("progress-fill").style.width = `${pct}%`;
+          document.getElementById("progress-label").textContent =
+            `${p.file} · ${pct}% · ${p.speed_mbps.toFixed(1)} MB/s${fmtEta(p.eta_seconds)}`;
+        });
       });
     </script>
   </body>
