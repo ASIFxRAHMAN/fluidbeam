@@ -1,5 +1,13 @@
 package com.asif.fluidbeam
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import com.google.zxing.BarcodeFormat
+import com.journeyapps.barcodescanner.BarcodeEncoder
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import uniffi.fluidbeam_core.parsePairingTicket
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -172,6 +180,17 @@ private fun formatEta(seconds: Long?): String {
     }
 }
 
+private fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
+    return runCatching {
+        BarcodeEncoder().encodeBitmap(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+    }.getOrNull()
+}
+
+private fun randomPairingCode(): String {
+    val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return (1..6).map { chars.random() }.joinToString("")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FluidBeamApp(
@@ -202,6 +221,26 @@ private fun FluidBeamApp(
     var pairAddr by remember { mutableStateOf(selected.addr) }
     var pairTicket by remember { mutableStateOf("") }
     var showBatteryGuide by remember { mutableStateOf(false) }
+
+    var pairCode by remember { mutableStateOf("") }
+    var showMyQr by remember { mutableStateOf(false) }
+    var myQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var myQrCode by remember { mutableStateOf("") }
+    var pairError by remember { mutableStateOf<String?>(null) }
+
+    val qrScanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@rememberLauncherForActivityResult
+        pairTicket = raw
+        val parsed = runCatching { parsePairingTicket(raw) }.getOrNull()
+        if (parsed != null) {
+            pairName = parsed.deviceName
+            pairAddr = "${parsed.host}:${parsed.port}"
+            pairCode = parsed.code
+            pairError = null
+        } else {
+            pairError = "Scanned QR is not a valid FluidBeam ticket"
+        }
+    }
 
     fun refreshMessages() {
         messages = db.listMessages(selected.id)
@@ -523,24 +562,72 @@ private fun FluidBeamApp(
     if (showPairDialog) {
         AlertDialog(
             onDismissRequest = { showPairDialog = false },
-            title = { Text("Pair / Set PC Address") },
+            title = { Text("Pair / Verify Device") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val opts = ScanOptions().apply {
+                                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                    setPrompt("Scan FluidBeam pairing QR")
+                                    setBeepEnabled(false)
+                                    setOrientationLocked(false)
+                                }
+                                qrScanner.launch(opts)
+                            }
+                        ) { Text("Scan QR") }
+                        OutlinedButton(
+                            enabled = engine != null,
+                            onClick = {
+                                val eng = engine ?: return@OutlinedButton
+                                val code = randomPairingCode()
+                                val host = pairAddr.substringBefore(':').ifBlank { "0.0.0.0" }
+                                val port = pairAddr.substringAfter(':', "53318")
+                                    .toUShortOrNull() ?: 53318u.toUShort()
+                                val ticket = runCatching {
+                                    eng.makePairingTicket(Build.MODEL ?: "Android", host, port, code)
+                                }.getOrNull()
+                                if (ticket != null) {
+                                    myQrCode = ticket.code
+                                    myQrBitmap = generateQrBitmap(ticket.rawJson)
+                                    showMyQr = true
+                                } else {
+                                    pairError = "Could not generate pairing QR"
+                                }
+                            }
+                        ) { Text("My QR") }
+                    }
                     OutlinedTextField(
                         value = pairName,
                         onValueChange = { pairName = it },
-                        label = { Text("Device name") }
+                        label = { Text("Device name") },
+                        singleLine = true
                     )
                     OutlinedTextField(
                         value = pairAddr,
                         onValueChange = { pairAddr = it },
-                        label = { Text("IP:Port (e.g. 192.168.0.10:53318)") }
+                        label = { Text("IP:Port (e.g. 192.168.0.10:53318)") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = pairCode,
+                        onValueChange = { pairCode = it.uppercase().take(6) },
+                        label = { Text("6-char code (optional)") },
+                        singleLine = true
                     )
                     OutlinedTextField(
                         value = pairTicket,
                         onValueChange = { pairTicket = it },
-                        label = { Text("Optional pairing ticket JSON") }
+                        label = { Text("Or paste ticket JSON") }
                     )
+                    pairError?.let { err ->
+                        Text(
+                            text = err,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -549,15 +636,26 @@ private fun FluidBeamApp(
                     val finalAddr: String
                     val finalFp: String
                     if (pairTicket.isNotBlank()) {
-                        val json = runCatching { JSONObject(pairTicket.trim()) }.getOrNull()
-                        finalName = json?.optString("device_name")?.ifBlank { null }
-                            ?: json?.optString("deviceName")?.ifBlank { null }
-                            ?: pairName.trim().ifEmpty { "Asif's PC" }
-                        val host = json?.optString("host")?.ifBlank { null }
-                            ?: json?.optString("ip")?.ifBlank { null }
-                        val port = json?.optInt("port", 53318) ?: 53318
-                        finalAddr = if (host != null) "$host:$port" else pairAddr.trim()
-                        finalFp = json?.optString("fingerprint").orEmpty()
+                        val parsed = runCatching { parsePairingTicket(pairTicket.trim()) }.getOrNull()
+                        if (parsed != null) {
+                            if (pairCode.isNotBlank() && !pairCode.equals(parsed.code, ignoreCase = true)) {
+                                pairError = "6-char code does not match ticket (${parsed.code})"
+                                return@TextButton
+                            }
+                            finalName = parsed.deviceName.ifBlank { pairName.trim().ifEmpty { "Asif's PC" } }
+                            finalAddr = "${parsed.host}:${parsed.port}"
+                            finalFp = parsed.fingerprint
+                        } else {
+                            val json = runCatching { JSONObject(pairTicket.trim()) }.getOrNull()
+                            finalName = json?.optString("device_name")?.ifBlank { null }
+                                ?: json?.optString("deviceName")?.ifBlank { null }
+                                ?: pairName.trim().ifEmpty { "Asif's PC" }
+                            val host = json?.optString("host")?.ifBlank { null }
+                                ?: json?.optString("ip")?.ifBlank { null }
+                            val port = json?.optInt("port", 53318) ?: 53318
+                            finalAddr = if (host != null) "$host:$port" else pairAddr.trim()
+                            finalFp = json?.optString("fingerprint").orEmpty()
+                        }
                     } else {
                         finalName = pairName.trim().ifEmpty { "Asif's PC" }
                         finalAddr = pairAddr.trim()
@@ -566,12 +664,47 @@ private fun FluidBeamApp(
                     db.upsertDevice(finalName, finalAddr, "Owner", finalFp)
                     devices = db.listDevices()
                     selected = devices.firstOrNull { it.name == finalName } ?: devices.first()
+                    pairError = null
                     showPairDialog = false
                 }) { Text("Save") }
             }
         )
     }
 
+    if (showMyQr) {
+        AlertDialog(
+            onDismissRequest = { showMyQr = false },
+            title = { Text("My Pairing QR") },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    myQrBitmap?.let { bmp ->
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "FluidBeam Pairing QR",
+                            modifier = Modifier.size(220.dp)
+                        )
+                    }
+                    Text(
+                        text = "Code: $myQrCode",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    engine?.fingerprint()?.take(16)?.let { fp ->
+                        Text(
+                            text = "Fingerprint: $fp…",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMyQr = false }) { Text("Done") }
+            }
+        )
+    }
     if (showBatteryGuide) {
         AlertDialog(
             onDismissRequest = { showBatteryGuide = false },
