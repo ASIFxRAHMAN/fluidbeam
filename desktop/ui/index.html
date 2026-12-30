@@ -19,19 +19,26 @@
         background: #1e293b;
         padding: 24px 32px;
         border-radius: 12px;
-        text-align: center;
         border: 1px solid #334155;
+        min-width: 360px;
       }
       .muted {
         color: #94a3b8;
         font-size: 13px;
-        margin-top: 8px;
+        margin-top: 6px;
+        line-height: 1.5;
+      }
+      .ok {
+        color: #4ade80;
+      }
+      .err {
+        color: #f87171;
       }
     </style>
   </head>
   <body>
     <div class="card">
-      <h2>FluidBeam Desktop</h2>
+      <h2 style="margin: 0 0 8px 0;">FluidBeam Desktop</h2>
       <div id="status" class="muted">Starting core…</div>
     </div>
     <script>
@@ -39,7 +46,16 @@
         const el = document.getElementById("status");
         try {
           const info = await window.__TAURI__.core.invoke("get_status");
-          el.textContent = info;
+          const stateHtml = info.listening
+            ? `<span class="ok">Listening on :${info.port}</span>`
+            : `<span class="err">Listener error: ${info.listener_error || "unknown"}</span>`;
+          el.innerHTML = [
+            `Device: <b>${info.device_name}</b>`,
+            `ID: <code>${info.fingerprint.slice(0, 12)}…</code>`,
+            `Protocol v${info.protocol_version} · ${stateHtml}`,
+            `Devices in DB: ${info.device_count}`,
+            `Saving to: <code>${info.receive_dir}</code>`,
+          ].join("<br>");
         } catch (err) {
           el.textContent = "Error: " + err;
         }
