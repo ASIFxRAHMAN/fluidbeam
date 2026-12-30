@@ -220,7 +220,7 @@ fn handshake(
         .get_remote_static()
         .map(|k| k.to_vec())
         .ok_or_else(|| Error("peer sent no static key".into()))?;
-    let transport = state.into_transport_mode();
+    let transport = state.into_transport_mode()?;
     Ok(Connection {
         stream,
         transport,
