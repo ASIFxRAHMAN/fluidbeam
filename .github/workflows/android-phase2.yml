@@ -34,23 +34,13 @@ jobs:
         run: cargo install --locked cargo-ndk
 
       - name: Build Rust Android libraries & Kotlin bindings
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: |
           cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs \
-            build --manifest-path core/Cargo.toml --release
+            build --manifest-path core/Cargo.toml --release --lib
           mkdir -p android/app/src/main/java
-          cargo install --locked uniffi-bindgen --version 0.28.3 || \
-            cargo run --manifest-path core/Cargo.toml --features uniffi/cli --bin uniffi-bindgen -- \
-              generate --library core/target/aarch64-linux-android/release/libfluidbeam_core.so \
-              --language kotlin --out-dir android/app/src/main/java
-          if command -v uniffi-bindgen >/dev/null 2>&1; then
-            uniffi-bindgen generate \
-              --library core/target/aarch64-linux-android/release/libfluidbeam_core.so \
-              --language kotlin \
-              --out-dir android/app/src/main/java
-          fi
-
+          cargo run --manifest-path core/Cargo.toml --bin uniffi-bindgen -- \
+            generate --library android/app/src/main/jniLibs/arm64-v8a/libfluidbeam_core.so \
+            --language kotlin --out-dir android/app/src/main/java
       - name: Decode release keystore
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
