@@ -30,6 +30,8 @@ android {
                 storePassword = System.getenv("FLUIDBEAM_STORE_PASSWORD")
                 keyAlias = System.getenv("FLUIDBEAM_KEY_ALIAS")
                 keyPassword = System.getenv("FLUIDBEAM_KEY_PASSWORD")
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }
