@@ -3,6 +3,7 @@ package com.asif.fluidbeam
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -12,43 +13,47 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 
 class TransferForegroundService : Service() {
+
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            releaseLocks()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
+    override fun onCreate() {
+        super.onCreate()
         ensureChannel()
-        val label = intent?.getStringExtra(EXTRA_LABEL) ?: "Transferring files"
-        startForeground(NOTIF_ID, buildNotification(label))
-        acquireLocks()
-        return START_NOT_STICKY
     }
 
-    private fun acquireLocks() {
-        if (wakeLock == null) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FluidBeam:TransferWake")
-                .apply { setReferenceCounted(false); acquire(6 * 60 * 60 * 1000L) }
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CANCEL -> {
+                onCancelRequested?.invoke()
+                releaseLocks()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_UPDATE -> {
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: "FluidBeam"
+                val text = intent.getStringExtra(EXTRA_TEXT) ?: "Transferring…"
+                val progress = intent.getIntExtra(EXTRA_PROGRESS, -1)
+                val max = intent.getIntExtra(EXTRA_MAX, 100)
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIF_ID, buildNotification(title, text, progress, max))
+                return START_NOT_STICKY
+            }
+            ACTION_STOP -> {
+                releaseLocks()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            else -> {
+                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "FluidBeam"
+                val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Transfer active"
+                acquireLocks()
+                startForeground(NOTIF_ID, buildNotification(title, text, -1, 100))
+                return START_NOT_STICKY
+            }
         }
-        if (wifiLock == null) {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            @Suppress("DEPRECATION")
-            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "FluidBeam:WifiLock")
-                .apply { setReferenceCounted(false); acquire() }
-        }
-    }
-
-    private fun releaseLocks() {
-        wifiLock?.let { if (it.isHeld) it.release() }
-        wifiLock = null
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
     }
 
     override fun onDestroy() {
@@ -58,28 +63,116 @@ class TransferForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun ensureChannel() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val ch = NotificationChannel(
-            CHANNEL_ID,
-            "FluidBeam Transfers",
-            NotificationManager.IMPORTANCE_LOW
-        )
-        nm.createNotificationChannel(ch)
+    private fun acquireLocks() {
+        if (wakeLock?.isHeld != true) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FluidBeam:TransferWakeLock").apply {
+                setReferenceCounted(false)
+                // Safety cap of 60 minutes so a crash cannot hold the lock forever.
+                acquire(60 * 60 * 1000L)
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "FluidBeam:TransferWifiLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
     }
 
-    private fun buildNotification(text: String): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("FluidBeam")
+    private fun releaseLocks() {
+        runCatching {
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+        }
+        wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
+    }
+
+    private fun ensureChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "FluidBeam Transfers",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(title: String, text: String, progress: Int, max: Int): Notification {
+        val cancelIntent = Intent(this, TransferForegroundService::class.java).apply {
+            action = ACTION_CANCEL
+        }
+        val cancelPending = PendingIntent.getService(
+            this,
+            1,
+            cancelIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle(title)
             .setContentText(text)
             .setOngoing(true)
-            .build()
+            .setOnlyAlertOnce(true)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPending)
+
+        if (progress in 0..max) {
+            builder.setProgress(max, progress, false)
+        } else {
+            builder.setProgress(0, 0, true)
+        }
+        return builder.build()
+    }
 
     companion object {
-        const val CHANNEL_ID = "fluidbeam_transfers"
-        const val NOTIF_ID = 53318
-        const val ACTION_STOP = "com.asif.fluidbeam.STOP_TRANSFER"
-        const val EXTRA_LABEL = "label"
+        private const val CHANNEL_ID = "fluidbeam_transfers"
+        private const val NOTIF_ID = 2001
+
+        private const val ACTION_START = "com.asif.fluidbeam.action.START"
+        private const val ACTION_UPDATE = "com.asif.fluidbeam.action.UPDATE"
+        private const val ACTION_STOP = "com.asif.fluidbeam.action.STOP"
+        private const val ACTION_CANCEL = "com.asif.fluidbeam.action.CANCEL"
+
+        private const val EXTRA_TITLE = "title"
+        private const val EXTRA_TEXT = "text"
+        private const val EXTRA_PROGRESS = "progress"
+        private const val EXTRA_MAX = "max"
+
+        @Volatile
+        var onCancelRequested: (() -> Unit)? = null
+
+        fun start(context: Context, title: String = "FluidBeam", text: String = "Transfer active") {
+            val intent = Intent(context, TransferForegroundService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_TEXT, text)
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun updateProgress(context: Context, title: String, text: String, progress: Int, max: Int = 100) {
+            val intent = Intent(context, TransferForegroundService::class.java).apply {
+                action = ACTION_UPDATE
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_TEXT, text)
+                putExtra(EXTRA_PROGRESS, progress)
+                putExtra(EXTRA_MAX, max)
+            }
+            context.startService(intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, TransferForegroundService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
     }
 }
