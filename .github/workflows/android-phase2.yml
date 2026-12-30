@@ -1,0 +1,71 @@
+name: Android Phase 2 Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "android/**"
+      - ".github/workflows/android-phase2.yml"
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install cargo-ndk and uniffi-bindgen
+        run: cargo install --locked cargo-ndk uniffi-bindgen
+
+      - name: Build Rust Android libraries & Kotlin bindings
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs \
+            build --manifest-path core/Cargo.toml --release
+          mkdir -p android/app/src/main/java
+          uniffi-bindgen generate \
+            --library core/target/aarch64-linux-android/release/libfluidbeam_core.so \
+            --language kotlin \
+            --out-dir android/app/src/main/java
+
+      - name: Decode release keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p android/keystore
+          printf '%s' "$KS_B64" | tr -d '\n\r ' | base64 -d > android/keystore/release.jks
+
+      - name: Assemble signed release APK
+        working-directory: android
+        env:
+          FLUIDBEAM_STORE_FILE: keystore/release.jks
+          FLUIDBEAM_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          FLUIDBEAM_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          FLUIDBEAM_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          gradle --version || true
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleRelease --no-daemon
+          else
+            gradle assembleRelease --no-daemon
+          fi
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: fluidbeam-android-release
+          path: android/app/build/outputs/apk/release/*.apk
